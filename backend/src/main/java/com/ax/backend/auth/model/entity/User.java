@@ -1,6 +1,8 @@
 package com.ax.backend.auth.model.entity;
 
 import jakarta.persistence.*;
+
+import java.time.Instant;
 import java.time.LocalDateTime;
 
 import lombok.AllArgsConstructor;
@@ -49,9 +51,6 @@ public class User implements UserDetails {
 
     @Column(name = "account_lock")
     private boolean accountLock;
-
-    @Column(name = "refresh_token")
-    private String refreshToken;
 
     @Column(name = "created_at")
     @Builder.Default

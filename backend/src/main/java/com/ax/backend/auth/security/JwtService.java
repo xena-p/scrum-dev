@@ -20,19 +20,19 @@ public class JwtService {
                 .setSubject(user.getEmail())
                 .claim("role", user.getRole().name())
                 .setIssuedAt(new Date())
-                .setExpiration(new Date(System.currentTimeMillis() + 1000L * 60 * 60 * 24 * 365 * 100))
+                .setExpiration(new Date(System.currentTimeMillis() + 1000L * 60 * 60 * 24 * 365 * 100)) //change to shorter later
                 .signWith(getSignKey(), SignatureAlgorithm.HS256)
                 .compact();
     }
 
-    public String generateRefreshToken(User user) {
-        return Jwts.builder()
-                .setSubject(user.getEmail())
-                .setIssuedAt(new Date())
-                .setExpiration(new Date(System.currentTimeMillis() + 1000L * 60 * 60 * 24 * 7))
-                .signWith(getSignKey(), SignatureAlgorithm.HS256)
-                .compact();
-    }
+    // public String generateRefreshToken(User user) {
+    //     return Jwts.builder()
+    //             .setSubject(user.getEmail())
+    //             .setIssuedAt(new Date())
+    //             .setExpiration(new Date(System.currentTimeMillis() + 1000L * 60 * 60 * 24 * 7))
+    //             .signWith(getSignKey(), SignatureAlgorithm.HS256)
+    //             .compact();
+    // }
 
     public String extractEmail(String token) {
         return extractClaims(token).getSubject();

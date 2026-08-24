@@ -1,4 +1,4 @@
-package com.ax.backend;
+package com.ax.backend.auth;
 import com.ax.backend.auth.model.dto.AuthRequest;
 import com.ax.backend.auth.model.dto.AuthResponse;
 import com.ax.backend.auth.model.dto.RefreshRequest;
@@ -7,6 +7,7 @@ import com.ax.backend.auth.model.entity.User;
 import com.ax.backend.auth.repository.UserRepository;
 import com.ax.backend.auth.security.JwtService;
 import com.ax.backend.auth.service.UserService;
+import com.ax.backend.auth.security.TokenService;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -18,10 +19,12 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
-
+import org.springframework.test.util.ReflectionTestUtils;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 
@@ -37,6 +40,9 @@ class UserServiceTest {
     private UserRepository userRepository;
 
     @Mock
+    private TokenService tokenService;
+
+    @Mock
     private JwtService jwtService;
 
     @Mock
@@ -44,6 +50,14 @@ class UserServiceTest {
 
     @InjectMocks
     private UserService userService;
+
+    private static final long REFRESH_EXPIRATION_MS = 604800000L; // 7 days
+
+    @BeforeEach
+    void setUp() {
+        // Sets the private @Value field on the mocked instance
+        ReflectionTestUtils.setField(userService, "refreshExpirationMs", REFRESH_EXPIRATION_MS);
+    }
 
     @ParameterizedTest(name = "login: should authenticate and generate tokens for user {0}")
     @CsvSource({
@@ -61,7 +75,8 @@ class UserServiceTest {
 
         when(userRepository.findByEmail(email)).thenReturn(Optional.of(mockUser));
         when(jwtService.generateAccessToken(mockUser)).thenReturn("access-token-" + email);
-        when(jwtService.generateRefreshToken(mockUser)).thenReturn("refresh-token-" + email);
+        when(tokenService.generateOpaqueToken()).thenReturn("raw-refresh-token-" + email);
+        when(tokenService.hashToken("raw-refresh-token-" + email)).thenReturn("hashed-refresh-token-" + email);
 
         // Act
         AuthResponse response = userService.login(request);
@@ -69,8 +84,10 @@ class UserServiceTest {
         // Assert
         assertThat(response).isNotNull();
         assertThat(response.accessToken()).isEqualTo("access-token-" + email);
-        assertThat(response.refreshToken()).isEqualTo("refresh-token-" + email);
-        assertThat(mockUser.getRefreshToken()).isEqualTo("refresh-token-" + email);
+        assertThat(response.refreshToken()).isEqualTo("raw-refresh-token-" + email);
+        assertThat(mockUser.getRefreshTokenHash()).isEqualTo("hashed-refresh-token-" + email);
+        assertThat(mockUser.getRefreshTokenExpiry()).isNotNull();
+        assertThat(mockUser.getRefreshTokenExpiry()).isAfter(Instant.now());
 
         verify(authenticationManager).authenticate(
             new UsernamePasswordAuthenticationToken(email, password)
@@ -94,6 +111,7 @@ class UserServiceTest {
 
         verify(userRepository, never()).findByEmail(anyString());
         verify(jwtService, never()).generateAccessToken(any(User.class));
+        verify(tokenService, never()).generateOpaqueToken();
         verify(userRepository, never()).save(any(User.class));
     }
 
@@ -111,6 +129,7 @@ class UserServiceTest {
 
         verify(authenticationManager).authenticate(any(UsernamePasswordAuthenticationToken.class));
         verify(jwtService, never()).generateAccessToken(any(User.class));
+        verify(tokenService, never()).generateOpaqueToken();
         verify(userRepository, never()).save(any(User.class));
     }
 
@@ -122,17 +141,20 @@ class UserServiceTest {
     @DisplayName("refresh: should rotate tokens and save new refresh token when valid")
     void refresh_ValidToken_Success() {
         // Arrange
-        String oldRefreshToken = "valid-refresh-token";
-        RefreshRequest request = new RefreshRequest(oldRefreshToken);
+    String rawOldToken = "valid-raw-refresh-token";
+        String hashedOldToken = "hashed-old-token";
+        RefreshRequest request = new RefreshRequest(rawOldToken);
 
         User mockUser = new User();
         mockUser.setEmail("dev@example.com");
-        mockUser.setRefreshToken(oldRefreshToken);
+        mockUser.setRefreshTokenHash(hashedOldToken);
+        mockUser.setRefreshTokenExpiry(Instant.now().plus(7, ChronoUnit.DAYS));
 
-        when(jwtService.extractEmail(oldRefreshToken)).thenReturn("dev@example.com");
-        when(userRepository.findByEmail("dev@example.com")).thenReturn(Optional.of(mockUser));
+        when(tokenService.hashToken(rawOldToken)).thenReturn(hashedOldToken);
+        when(userRepository.findByRefreshTokenHash(hashedOldToken)).thenReturn(Optional.of(mockUser));
         when(jwtService.generateAccessToken(mockUser)).thenReturn("new-access-token");
-        when(jwtService.generateRefreshToken(mockUser)).thenReturn("new-refresh-token");
+        when(tokenService.generateOpaqueToken()).thenReturn("new-raw-refresh-token");
+        when(tokenService.hashToken("new-raw-refresh-token")).thenReturn("new-hashed-refresh-token");
 
         // Act
         AuthResponse response = userService.refresh(request);
@@ -140,10 +162,10 @@ class UserServiceTest {
         // Assert
         assertThat(response).isNotNull();
         assertThat(response.accessToken()).isEqualTo("new-access-token");
-        assertThat(response.refreshToken()).isEqualTo("new-refresh-token");
-        assertThat(mockUser.getRefreshToken()).isEqualTo("new-refresh-token");
+        assertThat(response.refreshToken()).isEqualTo("new-raw-refresh-token");
+        assertThat(mockUser.getRefreshTokenHash()).isEqualTo("new-hashed-refresh-token");
+        assertThat(mockUser.getRefreshTokenExpiry()).isAfter(Instant.now());
 
-        verify(jwtService).extractEmail(oldRefreshToken);
         verify(userRepository).save(mockUser);
     }
 
@@ -151,23 +173,24 @@ class UserServiceTest {
     @DisplayName("refresh: should throw RuntimeException when token does not match database")
     void refresh_TokenMismatch_ThrowsRuntimeException() {
         // Arrange
-        String passedToken = "tampered-token";
-        RefreshRequest request = new RefreshRequest(passedToken);
+        String rawToken = "expired-raw-token";
+        String hashedToken = "hashed-expired-token";
+        RefreshRequest request = new RefreshRequest(rawToken);
 
         User mockUser = new User();
-        mockUser.setEmail("dev@example.com");
-        mockUser.setRefreshToken("actual-database-token");
+        mockUser.setRefreshTokenHash(hashedToken);
+        mockUser.setRefreshTokenExpiry(Instant.now().minus(1, ChronoUnit.DAYS)); // Expired yesterday
 
-        when(jwtService.extractEmail(passedToken)).thenReturn("dev@example.com");
-        when(userRepository.findByEmail("dev@example.com")).thenReturn(Optional.of(mockUser));
+        when(tokenService.hashToken(rawToken)).thenReturn(hashedToken);
+        when(userRepository.findByRefreshTokenHash(hashedToken)).thenReturn(Optional.of(mockUser));
 
         // Act & Assert
         assertThatThrownBy(() -> userService.refresh(request))
                 .isInstanceOf(RuntimeException.class)
-                .hasMessage("Invalid refresh token");
+                .hasMessage("Refresh token has expired");
 
         verify(jwtService, never()).generateAccessToken(any(User.class));
-        verify(jwtService, never()).generateRefreshToken(any(User.class));
+        verify(tokenService, never()).generateOpaqueToken();
         verify(userRepository, never()).save(any(User.class));
     }
 
@@ -175,16 +198,20 @@ class UserServiceTest {
     @DisplayName("refresh: should throw NoSuchElementException when email from token does not exist in database")
     void refresh_UserNotFound_ThrowsNoSuchElementException() {
         // Arrange
-        String refreshToken = "token-for-deleted-user";
-        RefreshRequest request = new RefreshRequest(refreshToken);
+        String rawToken = "unknown-raw-token";
+        String hashedToken = "unknown-hash";
+        RefreshRequest request = new RefreshRequest(rawToken);
 
-        when(jwtService.extractEmail(refreshToken)).thenReturn("deleted@example.com");
-        when(userRepository.findByEmail("deleted@example.com")).thenReturn(Optional.empty());
+        when(tokenService.hashToken(rawToken)).thenReturn(hashedToken);
+        when(userRepository.findByRefreshTokenHash(hashedToken)).thenReturn(Optional.empty());
 
         // Act & Assert
         assertThatThrownBy(() -> userService.refresh(request))
-                .isInstanceOf(NoSuchElementException.class);
+                .isInstanceOf(RuntimeException.class)
+                .hasMessage("Invalid refresh token");
 
+        verify(jwtService, never()).generateAccessToken(any(User.class));
+        verify(tokenService, never()).generateOpaqueToken();
         verify(userRepository, never()).save(any(User.class));
     }
 }

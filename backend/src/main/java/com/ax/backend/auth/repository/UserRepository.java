@@ -15,5 +15,5 @@ when a User entity has not yet been persisted to the database and therefore does
 
 public interface UserRepository extends JpaRepository<User, Long> {
     Optional<User> findByEmail(String email);
-    Optional<User> findByRefreshToken(String token);
+    Optional<User> findByRefreshTokenHash(String refreshTokenHash);
 }
